@@ -31,9 +31,15 @@ function formatDate(iso: string) {
 
 type Tab = "transactions" | "cashier" | "cashier-booking" | "store-sales" | "entrance-sales" | "expenses-store" | "expenses-entrance" | "reservation" | "petty-monitoring" | "analytics" | "food-sales" | "booking-ledger" | "maint-monitoring" | "daily-summary";
 
+function isExcludedStatus(status?: string | null) {
+  if (!status) return false;
+  const s = status.trim().toLowerCase();
+  return s === "cancelled" || s === "void" || s === "voided" || s === "refunded";
+}
+
 export const ENTRANCE_SUMMARY_MODULES = ["Entrance"];
 export function isEntranceSummaryEligible(t: { module: string; booking_type?: string | null; status?: string | null }) {
-  if (t.status === "Cancelled") return false;
+  if (isExcludedStatus(t.status)) return false;
   return t.module === "Entrance" || t.module === "Booking";
 }
 export function getEntranceGrandTotal(t: Transaction | any): number {
@@ -73,7 +79,7 @@ export function buildEntranceDaily(txns: Transaction[], month: string, payments:
     if (seenPay.has(p.id)) continue;
     seenPay.add(p.id);
     const b = bookingById.get(Number(p.transaction_id));
-    if (b && (b.status === "Cancelled" || b.module !== "Booking")) continue;
+    if (!b || isExcludedStatus(b.status) || b.module !== "Booking") continue;
     const pDate = String(p.payment_date || "").slice(0, 10);
     if (pDate.slice(0, 7) !== month) continue;
     const amt = Number(p.amount) || 0;
@@ -82,7 +88,7 @@ export function buildEntranceDaily(txns: Transaction[], month: string, payments:
     }
   }
   for (const t of txns) {
-    if (!t || t.status === "Cancelled") continue;
+    if (!t || isExcludedStatus(t.status)) continue;
     const key = String(t.id ?? t.transaction_no);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -90,8 +96,8 @@ export function buildEntranceDaily(txns: Transaction[], month: string, payments:
       // If this booking has payment records in booking_payments, skip to prevent duplicate counting
       if (t.id != null && withPayments.has(Number(t.id))) continue;
       const dep = Number(t.deposit_amount) || 0;
-      if (dep <= 0) continue;
-      const depDate = t.deposit_date ? String(t.deposit_date).slice(0, 10) : localYMD(t.date_time);
+      if (dep <= 0 || !t.deposit_date) continue;
+      const depDate = String(t.deposit_date).slice(0, 10);
       if (depDate.slice(0, 7) === month) {
         map.set(depDate, (map.get(depDate) || 0) + dep);
       }
@@ -118,32 +124,69 @@ function EntranceSalesSummary() {
     const [y, m] = monthFilter.split("-").map(Number);
     const last = new Date(y, m, 0).getDate();
     const from = `${monthFilter}-01`, to = `${monthFilter}-${String(last).padStart(2, "0")}`;
+    const prevDay = new Date(y, m - 1, 0);
+    const fromBuf = `${prevDay.getFullYear()}-${String(prevDay.getMonth() + 1).padStart(2, "0")}-${String(prevDay.getDate()).padStart(2, "0")}`;
+    const nextDay = new Date(y, m, 1);
+    const toBuf = `${nextDay.getFullYear()}-${String(nextDay.getMonth() + 1).padStart(2, "0")}-${String(nextDay.getDate()).padStart(2, "0")}`;
     (async () => {
-      const [txns, bookings, paysRes, allPayIdsRes] = await Promise.all([
-        getTransactions({ dateFrom: from, dateTo: to }),
-        getTransactions({ module: "Booking" }),
-        supabase.from("booking_payments").select("id, transaction_id, payment_date, amount").gte("payment_date", from).lte("payment_date", to),
-        supabase.from("booking_payments").select("transaction_id"),
+      const [entranceTxns, legacyBookingsRes, paysRes] = await Promise.all([
+        getTransactions({ module: "Entrance", dateFrom: fromBuf, dateTo: toBuf }),
+        supabase
+          .from("transactions")
+          .select("*")
+          .eq("module", "Booking")
+          .gte("deposit_date", from)
+          .lte("deposit_date", to),
+        supabase
+          .from("booking_payments")
+          .select("id, transaction_id, payment_date, amount")
+          .gte("payment_date", from)
+          .lte("payment_date", to),
       ]);
       const payments = (paysRes.data || []) as BookingPaymentRow[];
-      const allPayIds = allPayIdsRes.data || [];
+      const legacyBookings = (legacyBookingsRes.data || []) as Transaction[];
+
+      const paymentTxnIds = [...new Set(payments.map(p => Number(p.transaction_id)).filter(id => Number.isFinite(id) && id > 0))];
+      const legacyIds = [...new Set(legacyBookings.map(b => Number(b.id)).filter(id => Number.isFinite(id) && id > 0))];
+
       const byId = new Map<number, Transaction>();
-      for (const b of bookings) {
+      for (const b of legacyBookings) {
         if (b.id != null) byId.set(b.id, b);
       }
-      for (const t of txns) {
-        if (t.id != null && !byId.has(t.id) && t.module === "Booking") byId.set(t.id, t);
+
+      const missingBookingIds = paymentTxnIds.filter(id => !byId.has(id));
+      for (let i = 0; i < missingBookingIds.length; i += 200) {
+        const chunk = missingBookingIds.slice(i, i + 200);
+        const { data: bks } = await supabase
+          .from("transactions")
+          .select("id, transaction_no, module, status, booking_type, deposit_amount, deposit_date, date_time")
+          .in("id", chunk);
+        for (const b of (bks || []) as Transaction[]) {
+          if (b.id != null) byId.set(b.id, b);
+        }
       }
+
+      const marker: BookingPaymentRow[] = [];
+      for (let i = 0; i < legacyIds.length; i += 200) {
+        const chunk = legacyIds.slice(i, i + 200);
+        const { data: payMarkers } = await supabase
+          .from("booking_payments")
+          .select("transaction_id")
+          .in("transaction_id", chunk);
+        for (const r of payMarkers || []) {
+          marker.push({ id: -1, transaction_id: Number(r.transaction_id), payment_date: "0000-00-00", amount: 0 });
+        }
+      }
+
       const allTxnsMap = new Map<string, Transaction>();
-      for (const t of txns) {
+      for (const t of entranceTxns) {
         if (t.module === "Entrance") {
           allTxnsMap.set(String(t.id ?? t.transaction_no), t);
         }
       }
-      for (const b of bookings) {
+      for (const b of legacyBookings) {
         allTxnsMap.set(String(b.id ?? b.transaction_no), b);
       }
-      const marker = (allPayIds || []).map((r: any) => ({ id: -1, transaction_id: Number(r.transaction_id), payment_date: "0000-00-00", amount: 0 }));
       setRows(buildEntranceDaily([...allTxnsMap.values()], monthFilter, [...payments, ...marker], byId));
     })();
   }, [monthFilter]);

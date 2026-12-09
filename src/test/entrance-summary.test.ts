@@ -99,3 +99,84 @@ test("Logged booking payment replaces deposit fallback without duplicate countin
 
   expect(result).toEqual([{ date: "2026-11-11", total: 2000 }]);
 });
+
+test("Excludes orphaned booking payments without a valid parent booking", () => {
+  const orphanPayment = [
+    { id: 501, transaction_id: 9999, payment_date: "2026-11-26", amount: 5500 },
+  ];
+
+  const result = buildEntranceDaily([], "2026-11", orphanPayment as any, new Map());
+  expect(result).toEqual([]);
+});
+
+test("Excludes bookings with null deposit_date when no booking_payments record exists", () => {
+  const bookingNoDepositDate: any = {
+    id: 622,
+    transaction_no: "BK-622",
+    module: "Booking",
+    booking_type: "Exclusive",
+    date_time: "2026-11-26T09:00:00Z",
+    amount_paid: 7500,
+    deposit_amount: 7500,
+    deposit_date: null,
+    date_settled: "2026-11-26",
+  };
+
+  const result = buildEntranceDaily([bookingNoDepositDate], "2026-11", [], new Map([[622, bookingNoDepositDate]]));
+  expect(result).toEqual([]);
+});
+
+test("Includes verified settlement payments on payment_date and deduplicates payment IDs", () => {
+  const booking622: any = {
+    id: 622,
+    transaction_no: "BK-622",
+    module: "Booking",
+    booking_type: "Exclusive",
+    status: "ONGOING",
+    date_time: "2026-11-10T09:00:00Z",
+    amount_paid: 7500,
+    deposit_amount: 7500,
+    deposit_date: null,
+    date_settled: "2026-11-26",
+  };
+
+  const booking616: any = {
+    id: 616,
+    transaction_no: "BK-616",
+    module: "Booking",
+    booking_type: "Non-Exclusive",
+    status: "ONGOING",
+    date_time: "2026-11-12T09:00:00Z",
+    amount_paid: 13000,
+    deposit_amount: 13000,
+    deposit_date: null,
+    date_settled: "2026-11-29",
+  };
+
+  const cancelledBooking: any = {
+    id: 699,
+    transaction_no: "BK-699",
+    module: "Booking",
+    status: "Cancelled",
+    date_time: "2026-11-26T09:00:00Z",
+  };
+
+  const payments = [
+    { id: 1001, transaction_id: 622, payment_date: "2026-11-26", amount: 5500 },
+    { id: 1001, transaction_id: 622, payment_date: "2026-11-26", amount: 5500 },
+    { id: 1002, transaction_id: 616, payment_date: "2026-11-29", amount: 11500 },
+    { id: 1003, transaction_id: 699, payment_date: "2026-11-26", amount: 3000 },
+  ];
+
+  const byId = new Map<number, any>([
+    [622, booking622],
+    [616, booking616],
+    [699, cancelledBooking],
+  ]);
+
+  const result = buildEntranceDaily([booking622, booking616, cancelledBooking], "2026-11", payments as any, byId);
+  expect(result).toEqual([
+    { date: "2026-11-26", total: 5500 },
+    { date: "2026-11-29", total: 11500 },
+  ]);
+});
